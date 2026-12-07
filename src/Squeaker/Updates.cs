@@ -15,7 +15,7 @@ sealed class Updates
     public static readonly string AppVersion =
         (typeof(Updates).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0-dev").Split('+')[0];
 
-    const string LatestReleaseUrl = "https://api.github.com/repos/runamonk/Squeaker/releases/latest";
+    const string Repo = "runamonk/Squeaker";
     const string UpdaterName = "SqueakerUpdater.exe";
     static readonly string UpdateFolder = Path.Combine(Path.GetTempPath(), "Squeaker-update");
     // Not straight away at sign-in, when everything else is starting too.
@@ -68,8 +68,8 @@ sealed class Updates
             using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             http.DefaultRequestHeaders.UserAgent.ParseAdd("Squeaker/" + AppVersion);
             using var check = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            using var release = JsonDocument.Parse(await http.GetStringAsync(LatestReleaseUrl, check.Token));
-            var tag = release.RootElement.GetProperty("tag_name").GetString() ?? "";
+            var release = await LatestRelease(http, check.Token);
+            var tag = release.Tag;
             if (!Version.TryParse(tag.TrimStart('v'), out var latest))
                 throw new IOException($"The latest release has an unexpected version ({tag}).");
             if (latest <= current)
@@ -78,13 +78,6 @@ sealed class Updates
                 return;
             }
             if (quiet && latest == _declined) return;
-
-            var asset = release.RootElement.GetProperty("assets").EnumerateArray()
-                .FirstOrDefault(a => a.GetProperty("name").GetString()?.EndsWith("-win-x64.zip", StringComparison.OrdinalIgnoreCase) == true);
-            if (asset.ValueKind == JsonValueKind.Undefined) throw new IOException($"Version {latest} has no Windows download.");
-            var digest = asset.TryGetProperty("digest", out var value) ? value.GetString() : null;
-            if (digest == null || !digest.StartsWith("sha256:", StringComparison.Ordinal))
-                throw new IOException($"Version {latest} has no checksum, so it can't be verified.");
 
             if (!await Dialog.Show("Update Squeaker", $"Version {latest} is available. You have {AppVersion}.\n\nSqueaker restarts to install it, which takes a few seconds.", "Update", "Not now"))
             {
@@ -97,7 +90,7 @@ sealed class Updates
                 throw new IOException($"{UpdaterName} is missing, so this copy can't update itself. Download version {latest} from GitHub instead.");
             Directory.CreateDirectory(UpdateFolder);
             var zip = Path.Combine(UpdateFolder, $"Squeaker-{latest}.zip");
-            await Download(http, asset.GetProperty("browser_download_url").GetString()!, zip, digest["sha256:".Length..], latest);
+            await Download(http, release.Zip, zip, release.Sha256, latest);
 
             // The updater runs from temp so nothing in the app folder is in use while it installs.
             var copy = Path.Combine(UpdateFolder, UpdaterName);
@@ -122,6 +115,52 @@ sealed class Updates
             _checking = false;
         }
     }
+
+    // The newest release: its tag, the Windows zip's address and the zip's sha256. github.com is asked
+    // first, because the API allows only 60 requests an hour per address, shared with every other app
+    // there. Releases list their checksums in SHA256SUMS; older ones without it go through the API.
+    static async Task<(string Tag, string Zip, string Sha256)> LatestRelease(HttpClient http, CancellationToken token)
+    {
+        try
+        {
+            // Redirects to .../releases/tag/v1.2.3.
+            using var head = await http.SendAsync(new HttpRequestMessage(HttpMethod.Head, $"https://github.com/{Repo}/releases/latest"), token);
+            head.EnsureSuccessStatusCode();
+            var tag = Uri.UnescapeDataString(head.RequestMessage!.RequestUri!.Segments[^1]);
+            var download = $"https://github.com/{Repo}/releases/download/{tag}/";
+            foreach (var line in (await http.GetStringAsync(download + "SHA256SUMS", token)).Split('\n'))
+                if (line.Split(' ', 2, StringSplitOptions.TrimEntries) is [{ Length: 64 } sha256, var name] &&
+                    name.EndsWith("-win-x64.zip", StringComparison.OrdinalIgnoreCase))
+                    return (tag, download + name.TrimStart('*'), sha256);
+        }
+        catch (HttpRequestException) { }
+
+        if (DateTime.UtcNow < _apiLimitedUntil) throw ApiLimited();
+        using var response = await http.GetAsync($"https://api.github.com/repos/{Repo}/releases/latest", token);
+        if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests ||
+            response.StatusCode == System.Net.HttpStatusCode.Forbidden && response.Headers.TryGetValues("X-RateLimit-Remaining", out var left) && left.FirstOrDefault() == "0")
+        {
+            _apiLimitedUntil = response.Headers.TryGetValues("X-RateLimit-Reset", out var reset) && long.TryParse(reset.FirstOrDefault(), out var at)
+                ? DateTimeOffset.FromUnixTimeSeconds(at).UtcDateTime
+                : DateTime.UtcNow + (response.Headers.RetryAfter?.Delta ?? TimeSpan.FromHours(1));
+            throw ApiLimited();
+        }
+        response.EnsureSuccessStatusCode();
+        using var release = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        var latest = release.RootElement.GetProperty("tag_name").GetString() ?? "";
+        var asset = release.RootElement.GetProperty("assets").EnumerateArray()
+            .FirstOrDefault(a => a.GetProperty("name").GetString()?.EndsWith("-win-x64.zip", StringComparison.OrdinalIgnoreCase) == true);
+        if (asset.ValueKind == JsonValueKind.Undefined) throw new IOException($"Release {latest} has no Windows download.");
+        var digest = asset.TryGetProperty("digest", out var value) ? value.GetString() : null;
+        if (digest == null || !digest.StartsWith("sha256:", StringComparison.Ordinal))
+            throw new IOException($"Release {latest} has no checksum, so it can't be verified.");
+        return (latest, asset.GetProperty("browser_download_url").GetString()!, digest["sha256:".Length..]);
+    }
+
+    // GitHub asked to wait; until then the API isn't asked at all.
+    static DateTime _apiLimitedUntil;
+    static IOException ApiLimited() =>
+        new($"No update check this time; GitHub asked to wait until {_apiLimitedUntil.ToLocalTime():t}. Nothing's wrong.");
 
     async Task Download(HttpClient http, string url, string zip, string sha256, Version version)
     {
